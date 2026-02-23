@@ -238,6 +238,8 @@ struct IndexBuildSettingsMsg: MessageHandler {
 
     private struct FailedToGetCompilerArgumentsError: Error {}
 
+    private typealias CompilerSearchPaths = (includePaths: Set<String>, frameworkPaths: Set<String>)
+
     func handle(request: Request, message: IndexBuildSettingsRequest) async throws -> IndexBuildSettingsResponse {
         let (buildRequest, buildDescription) = try await request.buildRequestAndDescription(for: message)
 
@@ -264,7 +266,235 @@ struct IndexBuildSettingsMsg: MessageHandler {
         guard let compilerArguments = indexingInfo.indexingInfo.compilerArguments else {
             throw FailedToGetCompilerArgumentsError()
         }
-        return IndexBuildSettingsResponse(compilerArguments: compilerArguments)
+        let augmentedCompilerArguments = augmentCompilerArgumentsWithDependencySearchPaths(
+            compilerArguments,
+            sourceConfiguredTarget: configuredTarget,
+            buildDescription: buildDescription,
+            buildRequest: buildRequest
+        )
+        return IndexBuildSettingsResponse(compilerArguments: augmentedCompilerArguments)
+    }
+
+    private func augmentCompilerArgumentsWithDependencySearchPaths(
+        _ compilerArguments: [String],
+        sourceConfiguredTarget: ConfiguredTarget?,
+        buildDescription: BuildDescription,
+        buildRequest: BuildRequest
+    ) -> [String] {
+        guard let sourceConfiguredTarget else {
+            return compilerArguments
+        }
+
+        let dependencySearchPaths = dependencySearchPaths(
+            for: sourceConfiguredTarget,
+            buildDescription: buildDescription,
+            buildRequest: buildRequest
+        )
+        guard dependencySearchPaths.includePaths.isEmpty == false
+                || dependencySearchPaths.frameworkPaths.isEmpty == false
+        else {
+            return compilerArguments
+        }
+
+        let existingSearchPaths = compilerSearchPaths(from: compilerArguments)
+        var existingIncludePaths = existingSearchPaths.includePaths
+        var existingFrameworkPaths = existingSearchPaths.frameworkPaths
+        var augmentedCompilerArguments = compilerArguments
+
+        for frameworkPath in dependencySearchPaths.frameworkPaths where existingFrameworkPaths.contains(frameworkPath) == false {
+            existingFrameworkPaths.insert(frameworkPath)
+            augmentedCompilerArguments.append("-F")
+            augmentedCompilerArguments.append(frameworkPath)
+        }
+
+        for includePath in dependencySearchPaths.includePaths where existingIncludePaths.contains(includePath) == false {
+            existingIncludePaths.insert(includePath)
+            augmentedCompilerArguments.append("-I")
+            augmentedCompilerArguments.append(includePath)
+        }
+
+        return augmentedCompilerArguments
+    }
+
+    private func dependencySearchPaths(
+        for sourceConfiguredTarget: ConfiguredTarget,
+        buildDescription: BuildDescription,
+        buildRequest: BuildRequest
+    ) -> (includePaths: [String], frameworkPaths: [String]) {
+        let configuredTargetsByGUID = Dictionary(
+            uniqueKeysWithValues: buildDescription.allConfiguredTargets.map { ($0.guid, $0) }
+        )
+        let dependencyRelationships = Dictionary(
+            buildDescription.targetDependencies.map { (ConfiguredTarget.GUID(id: $0.target.guid), [$0]) },
+            uniquingKeysWith: { $0 + $1 }
+        )
+
+        var visited = Set<ConfiguredTarget.GUID>([sourceConfiguredTarget.guid])
+        var dependencyGUIDQueue: [ConfiguredTarget.GUID] = []
+        var queueIndex = 0
+
+        func enqueueDependencies(of configuredTargetGUID: ConfiguredTarget.GUID) {
+            let directDependencyGUIDs = (dependencyRelationships[configuredTargetGUID] ?? [])
+                .flatMap(\.targetDependencies)
+                .map { ConfiguredTarget.GUID(id: $0.guid) }
+
+            for dependencyGUID in directDependencyGUIDs where visited.contains(dependencyGUID) == false {
+                visited.insert(dependencyGUID)
+                dependencyGUIDQueue.append(dependencyGUID)
+            }
+        }
+
+        enqueueDependencies(of: sourceConfiguredTarget.guid)
+
+        var includePaths = Set<String>()
+        var frameworkPaths = Set<String>()
+
+        while queueIndex < dependencyGUIDQueue.count {
+            let dependencyGUID = dependencyGUIDQueue[queueIndex]
+            queueIndex += 1
+            enqueueDependencies(of: dependencyGUID)
+
+            guard let dependencyConfiguredTarget = configuredTargetsByGUID[dependencyGUID] else {
+                continue
+            }
+
+            if let artifactInfo = buildDescription.artifactInfoPerTarget[dependencyConfiguredTarget] {
+                let searchPath = artifactInfo.path.dirname
+                if localFS.exists(searchPath), localFS.isDirectory(searchPath) {
+                    switch artifactInfo.kind {
+                    case .framework:
+                        frameworkPaths.insert(searchPath.str)
+                    case .staticLibrary, .dynamicLibrary:
+                        includePaths.insert(searchPath.str)
+                    case .executable:
+                        break
+                    }
+                }
+            }
+
+            appendPackageDependencyFallbackSearchPaths(
+                for: dependencyConfiguredTarget,
+                buildDescription: buildDescription,
+                buildRequest: buildRequest,
+                includePaths: &includePaths,
+                frameworkPaths: &frameworkPaths
+            )
+        }
+
+        return (includePaths: includePaths.sorted(), frameworkPaths: frameworkPaths.sorted())
+    }
+
+    private func appendPackageDependencyFallbackSearchPaths(
+        for dependencyConfiguredTarget: ConfiguredTarget,
+        buildDescription: BuildDescription,
+        buildRequest: BuildRequest,
+        includePaths: inout Set<String>,
+        frameworkPaths: inout Set<String>
+    ) {
+        let dependencyTargetGUID = dependencyConfiguredTarget.target.guid
+        guard dependencyTargetGUID.hasPrefix("PACKAGE-") else {
+            return
+        }
+
+        let configurationName = buildRequest.parameters.packageConfigurationOverride
+            ?? buildRequest.parameters.configuration
+
+        for outputRootPath in buildDescription.outputRootPaths(for: dependencyConfiguredTarget) {
+            var includeCandidates: [Path] = []
+            var frameworkCandidates: [Path] = []
+
+            includeCandidates.append(outputRootPath)
+            frameworkCandidates.append(outputRootPath.join("PackageFrameworks"))
+
+            if let configurationName, configurationName.isEmpty == false {
+                let configuredRoot = outputRootPath.join(configurationName)
+                includeCandidates.append(configuredRoot)
+                frameworkCandidates.append(configuredRoot.join("PackageFrameworks"))
+            }
+
+            for path in includeCandidates where localFS.exists(path) && localFS.isDirectory(path) {
+                includePaths.insert(path.str)
+            }
+            for path in frameworkCandidates where localFS.exists(path) && localFS.isDirectory(path) {
+                frameworkPaths.insert(path.str)
+            }
+        }
+    }
+
+    private func compilerSearchPaths(from args: [String]) -> CompilerSearchPaths {
+        var includePaths = Set<String>()
+        var frameworkPaths = Set<String>()
+
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+
+            if arg == "-Xcc", index + 1 < args.count {
+                let consumed = consumeSearchPathArgument(
+                    args,
+                    startIndex: index + 1,
+                    includePaths: &includePaths,
+                    frameworkPaths: &frameworkPaths
+                )
+                if consumed > 0 {
+                    index += 1 + consumed
+                    continue
+                }
+            }
+
+            let consumed = consumeSearchPathArgument(
+                args,
+                startIndex: index,
+                includePaths: &includePaths,
+                frameworkPaths: &frameworkPaths
+            )
+            if consumed > 0 {
+                index += consumed
+            } else {
+                index += 1
+            }
+        }
+
+        return (includePaths: includePaths, frameworkPaths: frameworkPaths)
+    }
+
+    private func consumeSearchPathArgument(
+        _ args: [String],
+        startIndex: Int,
+        includePaths: inout Set<String>,
+        frameworkPaths: inout Set<String>
+    ) -> Int {
+        guard let arg = args[safe: startIndex] else {
+            return 0
+        }
+
+        if arg == "-I" {
+            guard let path = args[safe: startIndex + 1] else {
+                return 0
+            }
+            includePaths.insert(path)
+            return 2
+        }
+
+        if arg == "-F" {
+            guard let path = args[safe: startIndex + 1] else {
+                return 0
+            }
+            frameworkPaths.insert(path)
+            return 2
+        }
+
+        if arg.hasPrefix("-I"), arg.count > 2 {
+            includePaths.insert(String(arg.dropFirst(2)))
+            return 1
+        }
+
+        if arg.hasPrefix("-F"), arg.count > 2 {
+            frameworkPaths.insert(String(arg.dropFirst(2)))
+            return 1
+        }
+
+        return 0
     }
 }
 

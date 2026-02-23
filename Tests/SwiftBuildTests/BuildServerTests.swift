@@ -53,7 +53,11 @@ extension Connection {
     }
 }
 
-fileprivate func withBuildServerConnection(setup: (Path) async throws -> (TestWorkspace, SWBBuildRequest), body: (any Connection, CollectingMessageHandler, Path) async throws -> Void) async throws {
+fileprivate func withBuildServerConnection(
+    behaviorOptions: SWBBuildServer.BehaviorOptions = .init(),
+    setup: (Path) async throws -> (TestWorkspace, SWBBuildRequest),
+    body: (any Connection, CollectingMessageHandler, Path) async throws -> Void
+) async throws {
     try await withTemporaryDirectory { (temporaryDirectory: NamedTemporaryDirectory) in
         try await withAsyncDeferrable { deferrable in
             let tmpDir = temporaryDirectory.path
@@ -69,7 +73,13 @@ fileprivate func withBuildServerConnection(setup: (Path) async throws -> (TestWo
 
             let connectionToServer = LocalConnection(receiverName: "server")
             let connectionToClient = LocalConnection(receiverName: "client")
-            let buildServer = SWBBuildServer(session: testSession.session, buildRequest: request, connectionToClient: connectionToClient, exitHandler: { _ in })
+            let buildServer = SWBBuildServer(
+                session: testSession.session,
+                buildRequest: request,
+                behaviorOptions: behaviorOptions,
+                connectionToClient: connectionToClient,
+                exitHandler: { _ in }
+            )
             let collectingMessageHandler = CollectingMessageHandler()
 
             connectionToServer.start(handler: buildServer)
@@ -363,6 +373,112 @@ fileprivate struct BuildServerTests: CoreBasedTests {
             #expect(logs.contains("Build Complete"))
             let optionsResponse = try #require(try await connection.send(TextDocumentSourceKitOptionsRequest(textDocument: .init(sourceA.uri), target: target.id, language: .swift)))
             try await runProcess([swiftCompilerPath.str] + optionsResponse.compilerArguments + ["-typecheck"], workingDirectory: optionsResponse.workingDirectory.map { Path($0) })
+        }
+    }
+
+    @Test(.requireSDKs(.host), .skipHostOS(.windows))
+    func sourceKitOptionsAutoPrepare() async throws {
+        try await withBuildServerConnection(
+            behaviorOptions: .init(autoPrepareBeforeSourceKitOptions: true),
+            setup: { tmpDir in
+                let testWorkspace = TestWorkspace(
+                    "aWorkspace",
+                    sourceRoot: tmpDir.join("Test"),
+                    projects: [
+                        TestProject(
+                            "aProject",
+                            defaultConfigurationName: "Debug",
+                            groupTree: TestGroup(
+                                "Foo",
+                                children: [
+                                    TestFile("a.swift"),
+                                    TestFile("b.swift"),
+                                ]
+                            ),
+                            buildConfigurations: [
+                                TestBuildConfiguration("Debug", buildSettings: [
+                                    "PRODUCT_NAME": "$(TARGET_NAME)",
+                                    "CODE_SIGNING_ALLOWED": "NO",
+                                    "SWIFT_VERSION": "5.0",
+                                ])
+                            ],
+                            targets: [
+                                TestStandardTarget(
+                                    "Target",
+                                    type: .dynamicLibrary,
+                                    buildConfigurations: [
+                                        TestBuildConfiguration("Debug", buildSettings: [:])
+                                    ],
+                                    buildPhases: [
+                                        TestSourcesBuildPhase([
+                                            "b.swift",
+                                        ])
+                                    ]
+                                ),
+                                TestStandardTarget(
+                                    "Target2",
+                                    type: .dynamicLibrary,
+                                    buildConfigurations: [
+                                        TestBuildConfiguration("Debug", buildSettings: [:])
+                                    ],
+                                    buildPhases: [
+                                        TestSourcesBuildPhase([
+                                            "a.swift",
+                                        ])
+                                    ],
+                                    dependencies: ["Target"]
+                                ),
+                            ]
+                        )
+                    ])
+
+                var request = SWBBuildRequest()
+                request.parameters = SWBBuildParameters()
+                request.parameters.action = "build"
+                request.parameters.configurationName = "Debug"
+                for target in testWorkspace.projects.flatMap({ $0.targets }) {
+                    request.add(target: SWBConfiguredTarget(guid: target.guid))
+                }
+                request.parameters.activeRunDestination = .host
+
+                try localFS.createDirectory(tmpDir.join("Test/aProject"), recursive: true)
+                try localFS.write(tmpDir.join("Test/aProject/b.swift"), contents: "public let x = 42")
+                try localFS.write(tmpDir.join("Test/aProject/a.swift"), contents: """
+                    import Target
+                    public func foo() {
+                        print(x)
+                    }
+                """)
+
+                return (testWorkspace, request)
+            }
+        ) { connection, collector, _ in
+            let targetsResponse = try await connection.send(WorkspaceBuildTargetsRequest())
+            let target = try #require(targetsResponse.targets.filter { $0.displayName == "Target2" }.only)
+            let sourcesResponse = try await connection.send(BuildTargetSourcesRequest(targets: [target.id]))
+            let sourceA = try #require(sourcesResponse.items.only?.sources.filter { $0.uri.fileURL?.lastPathComponent == "a.swift" }.only)
+
+            let optionsResponse = try #require(
+                try await connection.send(
+                    TextDocumentSourceKitOptionsRequest(
+                        textDocument: .init(sourceA.uri),
+                        target: target.id,
+                        language: .swift
+                    )
+                )
+            )
+            try await runProcess(
+                [swiftCompilerPath.str] + optionsResponse.compilerArguments + ["-typecheck"],
+                workingDirectory: optionsResponse.workingDirectory.map { Path($0) }
+            )
+
+            let logs = collector.notifications.withLock { notifications in
+                notifications.compactMap { notification in
+                    (notification as? OnBuildLogMessageNotification)?.message
+                }
+            }
+            #expect(logs.contains("Preparing targets"))
+            #expect(logs.contains("Build Complete"))
         }
     }
 

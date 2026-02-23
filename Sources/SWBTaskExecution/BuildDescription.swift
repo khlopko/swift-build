@@ -241,6 +241,11 @@ package final class BuildDescription: Serializable, Sendable, Encodable, Cacheab
         return targetTaskCounts.keys
     }
 
+    /// Output root paths tracked for a configured target. The list is ordered as [DSTROOT, OBJROOT, SYMROOT].
+    package func outputRootPaths(for configuredTarget: ConfiguredTarget) -> [Path] {
+        rootPathsPerTarget[configuredTarget] ?? []
+    }
+
     /// State of a build node to use for 'prepare-for-index' build operation.
     package struct BuildNodeToPrepareForIndex {
         package let target: ConfiguredTarget
