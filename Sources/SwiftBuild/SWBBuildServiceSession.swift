@@ -245,7 +245,9 @@ public final class SWBBuildServiceSession: Sendable {
 
         return try SWBIndexingHeaderInfo(
             productName: msg.productName,
-            copiedPathMap: Dictionary(uniqueKeysWithValues: msg.copiedPathMap.map { (try AbsolutePath(validating: $0.key), try AbsolutePath(validating: $0.value)) }))
+            copiedPathMap: Dictionary(uniqueKeysWithValues: msg.copiedPathMap.map { (try AbsolutePath(validating: $0.key), try AbsolutePath(validating: $0.value)) }),
+            copiedOutputPathMap: Dictionary(uniqueKeysWithValues: msg.copiedOutputPathMap.map { (try AbsolutePath(validating: $0.key), try AbsolutePath(validating: $0.value)) })
+        )
     }
 
     /// Generate information about the documentation that will be built for a given build request.

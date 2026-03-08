@@ -107,6 +107,7 @@ public actor SWBBuildServer: QueueBasedMessageHandler {
         )
         updatedBuildRequest.enableIndexBuildArena = true
         updatedBuildRequest.continueBuildingAfterErrors = true
+        updatedBuildRequest.useImplicitDependencies = true
 
         updatedBuildRequest.parameters.action = "indexbuild"
         var overridesTable = buildRequest.parameters.overrides.commandLine ?? SWBSettingsTable()
@@ -350,26 +351,403 @@ public actor SWBBuildServer: QueueBasedMessageHandler {
             guard let fileURL = request.textDocument.uri.fileURL else {
                 throw ResponseError.unknown("Text document is not a file")
             }
-            let response = try await session.indexCompilerArguments(
-                of: AbsolutePath(validating: fileURL.filePath.str),
-                in: request.target.configuredTargetIdentifier,
-                buildDescription: buildDescriptionID,
-                buildRequest: buildRequest
+            let indexingRequest = sourceKitOptionsRequest(buildDescriptionID: buildDescriptionID)
+            let sourceFilePath = try fileURL.filePath.str
+            let response = try await session.generateIndexingFileSettings(
+                for: indexingRequest,
+                targetID: request.target.configuredTargetIdentifier.targetGUID.rawValue,
+                filePath: sourceFilePath,
+                outputPathOnly: false,
+                delegate: PlanningOperationDelegate()
             )
-            return TextDocumentSourceKitOptionsResponse(compilerArguments: response)
+            guard let buildInfo = response.sourceFileBuildInfos.first(where: {
+                $0["sourceFilePath"]?.stringValue == sourceFilePath
+            }) ?? response.sourceFileBuildInfos.first else {
+                return nil
+            }
+            guard let compilerArguments = compilerArguments(for: request.language, from: buildInfo) else {
+                return nil
+            }
+            let workingDirectory = workingDirectory(for: request.language, from: compilerArguments)
+            let augmentedCompilerArguments = try await augmentCompilerArguments(
+                removingWorkingDirectoryArguments(from: compilerArguments),
+                for: request,
+                buildDescriptionID: buildDescriptionID
+            )
+            return TextDocumentSourceKitOptionsResponse(
+                compilerArguments: augmentedCompilerArguments,
+                workingDirectory: workingDirectory
+            )
         }
+    }
+
+    private func sourceKitOptionsRequest(buildDescriptionID: SWBBuildDescriptionID) -> SWBBuildRequest {
+        var request = buildRequest
+        request.buildDescriptionID = buildDescriptionID.rawValue
+        return request
+    }
+
+    private func compilerArguments(
+        for language: Language,
+        from buildInfo: [String: SWBPropertyListItem]
+    ) -> [String]? {
+        let primaryKey: String
+        let fallbackKey: String
+        switch language {
+        case .swift:
+            primaryKey = "swiftASTCommandArguments"
+            fallbackKey = "clangASTCommandArguments"
+        case .c, .cpp, .objective_c, .objective_cpp:
+            primaryKey = "clangASTCommandArguments"
+            fallbackKey = "swiftASTCommandArguments"
+        default:
+            return nil
+        }
+
+        return buildInfo[primaryKey]?.stringArrayValue
+            ?? buildInfo[fallbackKey]?.stringArrayValue
+    }
+
+    private func workingDirectory(
+        for language: Language,
+        from compilerArguments: [String]
+    ) -> String? {
+        switch language {
+        case .swift, .c, .cpp, .objective_c, .objective_cpp:
+            break
+        default:
+            return nil
+        }
+
+        for (index, argument) in compilerArguments.enumerated() {
+            if let value = argument.split(prefix: "-working-directory=") {
+                return value
+            }
+            if argument == "-working-directory", compilerArguments.indices.contains(index + 1) {
+                return compilerArguments[index + 1]
+            }
+        }
+        return nil
+    }
+
+    private func removingWorkingDirectoryArguments(from compilerArguments: [String]) -> [String] {
+        var result: [String] = []
+        var iterator = compilerArguments.makeIterator()
+
+        while let argument = iterator.next() {
+            if argument.hasPrefix("-working-directory=") {
+                continue
+            }
+            if argument == "-working-directory" {
+                _ = iterator.next()
+                continue
+            }
+            result.append(argument)
+        }
+
+        return result
+    }
+
+    private func dependencyTargetGUIDs(
+        of requestedTargets: [SWBConfiguredTargetIdentifier]
+    ) async throws -> [String] {
+        let requestedTargetGUIDs = requestedTargets.map(\.targetGUID.rawValue)
+        let dependencyTargetGUIDs = try await session.computeDependencyClosure(
+            targetGUIDs: requestedTargetGUIDs,
+            buildParameters: buildRequest.parameters,
+            includeImplicitDependencies: buildRequest.useImplicitDependencies,
+            dependencyScope: buildRequest.dependencyScope
+        )
+
+        var allTargetGUIDs: [String] = []
+        var seenTargetGUIDs = Set<String>()
+        for targetGUID in requestedTargetGUIDs + dependencyTargetGUIDs {
+            guard seenTargetGUIDs.insert(targetGUID).inserted else {
+                continue
+            }
+            allTargetGUIDs.append(targetGUID)
+        }
+
+        return allTargetGUIDs
+    }
+
+    private func resolvedConfiguredTargetsForIndex(
+        targetGUIDs: [String],
+        buildDescriptionID: SWBBuildDescriptionID
+    ) async throws -> [SWBConfiguredTargetIdentifier] {
+        let availableTargetGUIDs = Set(try await configuredTargetInfosByIdentifier(
+            buildDescriptionID: buildDescriptionID
+        ).keys.map(\.targetGUID.rawValue))
+
+        var selectedTargetGUIDs: [String] = []
+        var seenTargetGUIDs = Set<String>()
+        for targetGUID in targetGUIDs {
+            for matchingTargetGUID in availableTargetGUIDs
+                .filter({ $0 == targetGUID || $0.hasPrefix("\(targetGUID)-") })
+                .sorted()
+            {
+                guard seenTargetGUIDs.insert(matchingTargetGUID).inserted else {
+                    continue
+                }
+                selectedTargetGUIDs.append(matchingTargetGUID)
+            }
+        }
+
+        guard !selectedTargetGUIDs.isEmpty else {
+            return []
+        }
+
+        return try await session.selectConfiguredTargetsForIndex(
+            targets: selectedTargetGUIDs.map(SWBTargetGUID.init(rawValue:)),
+            buildDescription: buildDescriptionID,
+            buildRequest: buildRequest
+        )
+    }
+
+    private func configuredTargetInfosByIdentifier(
+        buildDescriptionID: SWBBuildDescriptionID
+    ) async throws -> [SWBConfiguredTargetIdentifier: SWBConfiguredTargetInfo] {
+        let targetInfos = try await session.configuredTargets(
+            buildDescription: buildDescriptionID,
+            buildRequest: buildRequest
+        )
+        return Dictionary(uniqueKeysWithValues: targetInfos.map { ($0.identifier, $0) })
+    }
+
+    private func augmentCompilerArguments(
+        _ compilerArguments: [String],
+        for request: TextDocumentSourceKitOptionsRequest,
+        buildDescriptionID: SWBBuildDescriptionID
+    ) async throws -> [String] {
+        let rootTarget = try request.target.configuredTargetIdentifier
+        let dependencyTargetGUIDs = try await dependencyTargetGUIDs(
+            of: [rootTarget]
+        )
+        let dependencyTargets = try await resolvedConfiguredTargetsForIndex(
+            targetGUIDs: dependencyTargetGUIDs,
+            buildDescriptionID: buildDescriptionID
+        ).filter {
+            $0.targetGUID != rootTarget.targetGUID
+        }
+        guard !dependencyTargets.isEmpty else {
+            return compilerArguments
+        }
+
+        let targetInfosByIdentifier = try await configuredTargetInfosByIdentifier(
+            buildDescriptionID: buildDescriptionID
+        )
+        let indexingRequest = sourceKitOptionsRequest(buildDescriptionID: buildDescriptionID)
+        var extraArguments: [String] = []
+
+        for dependencyTarget in dependencyTargets {
+            if let artifactInfo = targetInfosByIdentifier[dependencyTarget]?.artifactInfo {
+                extraArguments.append(contentsOf: compilerArgumentsForArtifactSearchPaths(
+                    artifactInfo: artifactInfo,
+                    language: request.language,
+                    existingArguments: compilerArguments
+                ))
+            }
+
+            let indexingHeaderInfo: SWBIndexingHeaderInfo? =
+                if request.language == .swift || request.language == .c || request.language == .cpp || request.language == .objective_c || request.language == .objective_cpp {
+                    try await session.generateIndexingHeaderInfo(
+                        for: indexingRequest,
+                        targetID: dependencyTarget.targetGUID.rawValue,
+                        delegate: PlanningOperationDelegate()
+                    )
+                } else {
+                    nil
+                }
+
+            if request.language == .swift {
+                extraArguments.append(contentsOf: try await compilerArgumentsForSwiftDependencySearchPaths(
+                    target: dependencyTarget,
+                    indexingHeaderInfo: indexingHeaderInfo,
+                    existingArguments: compilerArguments + extraArguments
+                ))
+            }
+
+            if let indexingHeaderInfo, request.language == .c || request.language == .cpp || request.language == .objective_c || request.language == .objective_cpp {
+                extraArguments.append(contentsOf: compilerArgumentsForCopiedFrameworkHeaders(
+                    headerInfo: indexingHeaderInfo,
+                    existingArguments: compilerArguments
+                ))
+            }
+        }
+
+        guard !extraArguments.isEmpty else {
+            return compilerArguments
+        }
+        return compilerArguments + extraArguments
+    }
+
+    private func compilerArgumentsForArtifactSearchPaths(
+        artifactInfo: SWBArtifactInfo,
+        language: Language,
+        existingArguments: [String]
+    ) -> [String] {
+        let artifactPath = Path(artifactInfo.path)
+        switch artifactInfo.kind {
+        case .framework:
+            let frameworkSearchPath = artifactPath.dirname.str
+            guard !hasSearchPathArgument(flag: "-F", path: frameworkSearchPath, in: existingArguments) else {
+                return []
+            }
+            return ["-F", frameworkSearchPath]
+        case .dynamicLibrary, .staticLibrary:
+            guard language == .swift else {
+                return []
+            }
+            let includeSearchPath = artifactPath.dirname.str
+            guard !hasSearchPathArgument(flag: "-I", path: includeSearchPath, in: existingArguments) else {
+                return []
+            }
+            return ["-I", includeSearchPath]
+        case .executable:
+            return []
+        }
+    }
+
+    private func compilerArgumentsForCopiedFrameworkHeaders(
+        headerInfo: SWBIndexingHeaderInfo,
+        existingArguments: [String]
+    ) -> [String] {
+        var extraArguments: [String] = []
+        var seenSearchPaths = Set<String>()
+
+        for destination in headerInfo.copiedPathMap.keys {
+            guard let frameworkSearchPath = frameworkSearchPath(forCopiedHeaderDestination: destination.pathString) else {
+                continue
+            }
+            guard seenSearchPaths.insert(frameworkSearchPath).inserted else {
+                continue
+            }
+            guard !hasSearchPathArgument(flag: "-F", path: frameworkSearchPath, in: existingArguments + extraArguments) else {
+                continue
+            }
+            extraArguments.append(contentsOf: ["-F", frameworkSearchPath])
+        }
+
+        return extraArguments
+    }
+
+    private func frameworkSearchPath(forCopiedHeaderDestination destination: String) -> String? {
+        var path = Path(destination)
+        while path.str != path.dirname.str {
+            if path.basename.hasSuffix(".framework") {
+                return path.dirname.str
+            }
+            path = path.dirname
+        }
+        return nil
+    }
+
+    private func hasSearchPathArgument(
+        flag: String,
+        path: String,
+        in compilerArguments: [String]
+    ) -> Bool {
+        for (index, argument) in compilerArguments.enumerated() {
+            if argument == flag, compilerArguments.indices.contains(index + 1), compilerArguments[index + 1] == path {
+                return true
+            }
+            if argument == "\(flag)\(path)" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func compilerArgumentsForSwiftDependencySearchPaths(
+        target: SWBConfiguredTargetIdentifier,
+        indexingHeaderInfo: SWBIndexingHeaderInfo?,
+        existingArguments: [String]
+    ) async throws -> [String] {
+        let level = SWBMacroEvaluationLevel.target(target.targetGUID.rawValue)
+        let perArchModuleFileDir = try await session.evaluateMacroAsString(
+            "PER_ARCH_MODULE_FILE_DIR",
+            level: level,
+            buildParameters: buildRequest.parameters,
+            overrides: nil
+        )
+        let targetBuildDir = try await session.evaluateMacroAsString(
+            "TARGET_BUILD_DIR",
+            level: level,
+            buildParameters: buildRequest.parameters,
+            overrides: nil
+        )
+        let builtProductsDir = try await session.evaluateMacroAsString(
+            "BUILT_PRODUCTS_DIR",
+            level: level,
+            buildParameters: buildRequest.parameters,
+            overrides: nil
+        )
+
+        var extraArguments: [String] = []
+        for searchPath in Set([perArchModuleFileDir, targetBuildDir, builtProductsDir]).subtracting([""]) {
+            guard !hasSearchPathArgument(flag: "-I", path: searchPath, in: existingArguments + extraArguments) else {
+                continue
+            }
+            extraArguments.append(contentsOf: ["-I", searchPath])
+        }
+
+        if let indexingHeaderInfo {
+            for searchPath in swiftModuleSearchPaths(from: indexingHeaderInfo) {
+                guard !hasSearchPathArgument(flag: "-I", path: searchPath, in: existingArguments + extraArguments) else {
+                    continue
+                }
+                extraArguments.append(contentsOf: ["-I", searchPath])
+            }
+        }
+
+        let packageFrameworksPath = Path(builtProductsDir).join("PackageFrameworks").str
+        if localFS.exists(Path(packageFrameworksPath)),
+           !hasSearchPathArgument(flag: "-F", path: packageFrameworksPath, in: existingArguments + extraArguments) {
+            extraArguments.append(contentsOf: ["-F", packageFrameworksPath])
+        }
+
+        return extraArguments
+    }
+
+    private func swiftModuleSearchPaths(from indexingHeaderInfo: SWBIndexingHeaderInfo) -> [String] {
+        var searchPaths = Set<String>()
+
+        for destination in indexingHeaderInfo.copiedOutputPathMap.keys {
+            guard let searchPath = swiftModuleSearchPath(forCopiedOutputDestination: destination.pathString) else {
+                continue
+            }
+            searchPaths.insert(searchPath)
+        }
+
+        return Array(searchPaths)
+    }
+
+    private func swiftModuleSearchPath(forCopiedOutputDestination destination: String) -> String? {
+        var path = Path(destination)
+        while path.str != path.dirname.str {
+            if path.basename.hasSuffix(".swiftmodule") {
+                return path.dirname.str
+            }
+            path = path.dirname
+        }
+        return nil
     }
 
     private func prepare(request: BuildTargetPrepareRequest) async throws -> LanguageServerProtocol.VoidResponse {
         try await preparationQueue.asyncThrowing {
-            var updatedBuildRequest = self.buildRequest
-            let targetGUIDs = try request.targets.map {
-                try $0.configuredTargetIdentifier.targetGUID.rawValue
+            guard self.buildDescriptionID != nil else {
+                throw ResponseError.unknown("No build description")
             }
+            var updatedBuildRequest = self.buildRequest
+            let requestedTargets = try request.targets.map { try $0.configuredTargetIdentifier }
+            let dependencyTargetGUIDs = try await self.dependencyTargetGUIDs(
+                of: requestedTargets
+            )
             updatedBuildRequest.buildCommand = .prepareForIndexing(
-                buildOnlyTheseTargets: targetGUIDs,
+                buildOnlyTheseTargets: dependencyTargetGUIDs,
                 enableIndexBuildArena: true
             )
+            updatedBuildRequest.useImplicitDependencies = true
             let buildOperation = try await self.session.createBuildOperation(
                 request: updatedBuildRequest,
                 delegate: PlanningOperationDelegate()
@@ -496,7 +874,7 @@ extension BuildTargetIdentifier {
     }
 }
 
-private final class PlanningOperationDelegate: SWBPlanningOperationDelegate, Sendable {
+private final class PlanningOperationDelegate: SWBIndexingDelegate, Sendable {
     func provisioningTaskInputs(targetGUID: String, provisioningSourceData: SWBProvisioningTaskInputsSourceData) async -> SWBProvisioningTaskInputs {
         return SWBProvisioningTaskInputs()
     }
@@ -518,5 +896,34 @@ fileprivate extension Language {
     case .swift: self = .swift
     }
   }
+}
+
+fileprivate extension SWBPropertyListItem {
+    var stringValue: String? {
+        guard case let .plString(value) = self else {
+            return nil
+        }
+        return value
+    }
+
+    var stringArrayValue: [String]? {
+        guard case let .plArray(values) = self else {
+            return nil
+        }
+        let strings = values.compactMap(\.stringValue)
+        guard strings.count == values.count else {
+            return nil
+        }
+        return strings
+    }
+}
+
+fileprivate extension String {
+    func split(prefix: String) -> String? {
+        guard hasPrefix(prefix) else {
+            return nil
+        }
+        return String(dropFirst(prefix.count))
+    }
 }
 #endif

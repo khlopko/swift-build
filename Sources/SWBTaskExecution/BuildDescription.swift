@@ -260,10 +260,12 @@ package final class BuildDescription: Serializable, Sendable, Encodable, Cacheab
                 }
                 for task in taskStore.tasksForTarget(selectedTarget) {
                     guard !task.isGate, task.preparesForIndexing else { continue }
-                    guard let ruleName = task.ruleInfo.first, ruleName == ProductPlan.preparedForIndexPreCompilationRuleName else { continue }
+                    guard let ruleName = task.ruleInfo.first,
+                          ruleName == ProductPlan.preparedForIndexPreCompilationRuleName || ruleName == ProductPlan.preparedForIndexModuleContentRuleName else {
+                        continue
+                    }
                     guard let output = (task.action as? AuxiliaryFileTaskAction)?.context.output else { continue }
                     nodesToBuild.append(BuildNodeToPrepareForIndex(target: selectedTarget, nodeName: output.str))
-                    break
                 }
             }
             return nodesToBuild

@@ -125,11 +125,13 @@ public struct IndexingHeaderInfoResponse: IndexingInfoResponse, Message, Equatab
 
     public let productName: String
     public let copiedPathMap: [String: String]
+    public let copiedOutputPathMap: [String: String]
 
-    public init(targetID: String, productName: String, copiedPathMap: [String: String]) {
+    public init(targetID: String, productName: String, copiedPathMap: [String: String], copiedOutputPathMap: [String: String]) {
         self.targetID = targetID
         self.productName = productName
         self.copiedPathMap = copiedPathMap
+        self.copiedOutputPathMap = copiedOutputPathMap
     }
 }
 

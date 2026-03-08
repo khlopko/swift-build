@@ -27,10 +27,12 @@ public struct SWBIndexingFileSettings: Sendable {
 public struct SWBIndexingHeaderInfo: Sendable {
     public let productName: String
     public let copiedPathMap: [AbsolutePath: AbsolutePath]
+    public let copiedOutputPathMap: [AbsolutePath: AbsolutePath]
 
-    init(productName: String, copiedPathMap: [AbsolutePath: AbsolutePath]) {
+    init(productName: String, copiedPathMap: [AbsolutePath: AbsolutePath], copiedOutputPathMap: [AbsolutePath: AbsolutePath]) {
         self.productName = productName
         self.copiedPathMap = copiedPathMap
+        self.copiedOutputPathMap = copiedOutputPathMap
     }
 }
 

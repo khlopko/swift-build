@@ -672,12 +672,21 @@ private struct GetIndexingHeaderInfoMsg: MessageHandler {
             }
 
             let productName = buildRequestContext.getCachedSettings(target.parameters, target: target.target).globalScope.evaluate(BuiltinMacros.PRODUCT_NAME)
-            let copiedHeaders = Dictionary(uniqueKeysWithValues: allTargetOutputPaths.intersection(buildDescription.copiedPathMap.keys).compactMap { path -> (String, String)? in
-                guard let copiedPath = buildDescription.copiedPathMap[path], ProjectHeaderInfo.headerFileExtensions.contains(Path(copiedPath).fileExtension) else { return nil }
+            let copiedOutputs = Dictionary(uniqueKeysWithValues: allTargetOutputPaths.intersection(buildDescription.copiedPathMap.keys).compactMap { path -> (String, String)? in
+                guard let copiedPath = buildDescription.copiedPathMap[path] else { return nil }
+                return (path, copiedPath)
+            })
+            let copiedHeaders = Dictionary(uniqueKeysWithValues: copiedOutputs.compactMap { path, copiedPath -> (String, String)? in
+                guard ProjectHeaderInfo.headerFileExtensions.contains(Path(copiedPath).fileExtension) else { return nil }
                 return (path, copiedPath)
             })
 
-            return IndexingHeaderInfoResponse(targetID: message.targetID, productName: productName, copiedPathMap: copiedHeaders)
+            return IndexingHeaderInfoResponse(
+                targetID: message.targetID,
+                productName: productName,
+                copiedPathMap: copiedHeaders,
+                copiedOutputPathMap: copiedOutputs
+            )
         }
     }
 }
